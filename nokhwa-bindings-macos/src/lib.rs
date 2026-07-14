@@ -126,6 +126,14 @@ mod internal {
             ) -> *mut std::os::raw::c_void;
 
             pub fn CVPixelBufferGetPixelFormatType(pixelBuffer: CVPixelBufferRef) -> OSType;
+
+            pub fn CVPixelBufferGetWidth(pixelBuffer: CVPixelBufferRef) -> std::os::raw::c_ulong;
+
+            pub fn CVPixelBufferGetHeight(pixelBuffer: CVPixelBufferRef) -> std::os::raw::c_ulong;
+
+            pub fn CVPixelBufferGetBytesPerRow(
+                pixelBuffer: CVPixelBufferRef,
+            ) -> std::os::raw::c_ulong;
         }
 
         #[repr(C)]
@@ -206,8 +214,9 @@ mod internal {
         AVMediaTypeMetadataObject, AVMediaTypeMuxed, AVMediaTypeSubtitle, AVMediaTypeText,
         AVMediaTypeTimecode, AVMediaTypeVideo, CGPoint, CMSampleBufferGetImageBuffer,
         CMVideoFormatDescriptionGetDimensions, CVImageBufferRef, CVPixelBufferGetBaseAddress,
-        CVPixelBufferGetDataSize, CVPixelBufferLockBaseAddress, CVPixelBufferUnlockBaseAddress,
-        NSObject, OSType,
+        CVPixelBufferGetBytesPerRow, CVPixelBufferGetDataSize, CVPixelBufferGetHeight,
+        CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
+        CVPixelBufferUnlockBaseAddress, NSObject, OSType,
     };
 
     use block::ConcreteBlock;
@@ -222,7 +231,7 @@ mod internal {
         CMFormatDescriptionRef, CMSampleBufferRef, CMTime, CMVideoDimensions,
     };
     use core_video_sys::{
-        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
         kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     };
@@ -368,19 +377,23 @@ mod internal {
         out_vec
     }
 
-    fn try_ns_arr_to_vec<T, TE>(data: *mut Object) -> Result<Vec<T>, TE>
+    // A single unrecognized entry (e.g. a device format with a FourCC
+    // nokhwa doesn't know about) does not fail the whole enumeration - it's
+    // just skipped. Devices with zero recognizable formats still yield an
+    // empty Vec, which callers already handle.
+    fn ns_arr_to_vec_lossy<T, TE>(data: *mut Object) -> Vec<T>
     where
         TE: Error,
         T: TryFrom<*mut Object, Error = TE>,
     {
         let length = unsafe { NSArray::count(data) };
 
-        let mut out_vec: Vec<T> = Vec::with_capacity(length as usize);
-        for index in 0..length {
-            let item = unsafe { NSArray::objectAtIndex(data, index) };
-            out_vec.push(T::try_from(item)?);
-        }
-        Ok(out_vec)
+        (0..length)
+            .filter_map(|index| {
+                let item = unsafe { NSArray::objectAtIndex(data, index) };
+                T::try_from(item).ok()
+            })
+            .collect()
     }
 
     fn compare_ns_string(this: *mut Object, other: core_media::NSString) -> bool {
@@ -402,7 +415,82 @@ mod internal {
             | kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             | kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => Some(FrameFormat::YUYV),
             kCMPixelFormat_24RGB => Some(FrameFormat::RAWRGB),
+            // OBS Virtual Camera (and other BGRA-native sources) advertise
+            // this FourCC; repacked to tightly-packed BGR24 in the capture
+            // callback since nokhwa-core's RAWBGR decoder expects 3bpp.
+            kCVPixelFormatType_32BGRA => Some(FrameFormat::RAWBGR),
             _ => None,
+        }
+    }
+
+    // CVPixelBuffer rows are stride-padded (bytes_per_row may exceed
+    // width * 4) and carry an alpha byte nokhwa-core's RAWBGR decoder
+    // doesn't expect: it decodes tightly-packed 3-bytes-per-pixel BGR24
+    // (see nokhwa-core's buf_bgr_to_rgb), so this walks each row using the
+    // real stride, drops alpha, and emits exactly width * height * 3 bytes.
+    fn bgra_to_bgr24(width: usize, height: usize, bytes_per_row: usize, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(width * height * 3);
+        for row in 0..height {
+            let row_start = row * bytes_per_row;
+            for col in 0..width {
+                let pixel_start = row_start + col * 4;
+                out.extend_from_slice(&data[pixel_start..pixel_start + 3]);
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::bgra_to_bgr24;
+
+        #[test]
+        fn bgra_to_bgr24_no_padding_preserves_channel_order() {
+            // 2x2 image, bytes_per_row == width * 4 (no padding).
+            #[rustfmt::skip]
+            let data: [u8; 16] = [
+                1, 2, 3, 255,    11, 12, 13, 255,
+                21, 22, 23, 255, 31, 32, 33, 255,
+            ];
+
+            let out = bgra_to_bgr24(2, 2, 8, &data);
+
+            assert_eq!(
+                out,
+                vec![1, 2, 3, 11, 12, 13, 21, 22, 23, 31, 32, 33]
+            );
+        }
+
+        #[test]
+        fn bgra_to_bgr24_with_row_padding_excludes_padding_bytes() {
+            // width 2 => 2 * 4 = 8 tight bytes/row, but bytes_per_row is 12,
+            // so each row carries 4 padding bytes that must not appear in
+            // the output.
+            #[rustfmt::skip]
+            let data: [u8; 24] = [
+                1, 2, 3, 255,    11, 12, 13, 255,   0xAA, 0xAA, 0xAA, 0xAA,
+                21, 22, 23, 255, 31, 32, 33, 255,   0xAA, 0xAA, 0xAA, 0xAA,
+            ];
+
+            let out = bgra_to_bgr24(2, 2, 12, &data);
+
+            assert_eq!(
+                out,
+                vec![1, 2, 3, 11, 12, 13, 21, 22, 23, 31, 32, 33]
+            );
+            assert!(!out.contains(&0xAA));
+        }
+
+        #[test]
+        fn bgra_to_bgr24_output_length_is_tightly_packed() {
+            let width = 4;
+            let height = 3;
+            let bytes_per_row = width * 4 + 16; // some arbitrary stride padding
+            let data = vec![0u8; bytes_per_row * height];
+
+            let out = bgra_to_bgr24(width, height, bytes_per_row, &data);
+
+            assert_eq!(out.len(), width * height * 3);
         }
     }
 
@@ -449,9 +537,29 @@ mod internal {
 
                 let buffer_length = unsafe { CVPixelBufferGetDataSize(image_buffer) };
                 let buffer_ptr = unsafe { CVPixelBufferGetBaseAddress(image_buffer) };
-                let buffer_as_vec = unsafe {
-                    std::slice::from_raw_parts_mut(buffer_ptr as *mut u8, buffer_length as usize)
+                let pixel_format = unsafe { CVPixelBufferGetPixelFormatType(image_buffer) };
+                #[allow(non_upper_case_globals)]
+                let buffer_as_vec = match pixel_format {
+                    kCVPixelFormatType_32BGRA => {
+                        let width = unsafe { CVPixelBufferGetWidth(image_buffer) } as usize;
+                        let height = unsafe { CVPixelBufferGetHeight(image_buffer) } as usize;
+                        let bytes_per_row =
+                            unsafe { CVPixelBufferGetBytesPerRow(image_buffer) } as usize;
+                        let raw = unsafe {
+                            std::slice::from_raw_parts(
+                                buffer_ptr as *const u8,
+                                buffer_length as usize,
+                            )
+                        };
+                        bgra_to_bgr24(width, height, bytes_per_row, raw)
+                    }
+                    _ => unsafe {
+                        std::slice::from_raw_parts_mut(
+                            buffer_ptr as *mut u8,
+                            buffer_length as usize,
+                        )
                         .to_vec()
+                    },
                 };
 
                 unsafe { CVPixelBufferUnlockBaseAddress(image_buffer, 0) };
@@ -953,9 +1061,11 @@ mod internal {
         }
 
         pub fn supported_formats_raw(&self) -> Result<Vec<AVCaptureDeviceFormat>, NokhwaError> {
-            try_ns_arr_to_vec::<AVCaptureDeviceFormat, NokhwaError>(unsafe {
-                msg_send![self.inner, formats]
-            })
+            Ok(
+                ns_arr_to_vec_lossy::<AVCaptureDeviceFormat, NokhwaError>(unsafe {
+                    msg_send![self.inner, formats]
+                }),
+            )
         }
 
         pub fn supported_formats(&self) -> Result<Vec<CameraFormat>, NokhwaError> {
@@ -1030,9 +1140,9 @@ mod internal {
         // thank you ffmpeg
         pub fn set_all(&mut self, descriptor: CameraFormat) -> Result<(), NokhwaError> {
             self.lock()?;
-            let format_list = try_ns_arr_to_vec::<AVCaptureDeviceFormat, NokhwaError>(unsafe {
+            let format_list = ns_arr_to_vec_lossy::<AVCaptureDeviceFormat, NokhwaError>(unsafe {
                 msg_send![self.inner, formats]
-            })?;
+            });
             let format_description_sel = sel!(formatDescription);
 
             let mut selected_format: *mut Object = std::ptr::null_mut();
@@ -2341,13 +2451,10 @@ mod internal {
                 FrameFormat::GRAY => kCMPixelFormat_8IndexedGray_WhiteIsZero,
                 FrameFormat::NV12 => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
                 FrameFormat::RAWRGB => kCMPixelFormat_24RGB,
-                FrameFormat::RAWBGR => {
-                    return Err(NokhwaError::SetPropertyError {
-                        property: "setVideoSettings".to_string(),
-                        value: "set frame format".to_string(),
-                        error: "Unsupported frame format BGR".to_string(),
-                    });
-                }
+                // AVCaptureVideoDataOutput then delivers 32BGRA pixel
+                // buffers, which is a passthrough for OBS Virtual Camera
+                // since that's its native format.
+                FrameFormat::RAWBGR => kCVPixelFormatType_32BGRA,
             };
             let obj = CFNumber::from(cmpixelfmt as i32);
             let obj = obj.as_CFTypeRef() as *mut Object;
