@@ -36,6 +36,9 @@ use std::{ffi::CString, sync::Arc, time::Duration};
 
 use std::{borrow::Cow, collections::HashMap};
 
+#[cfg(target_os = "macos")]
+const FRAME_RECV_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The backend struct that interfaces with V4L2.
 /// To see what this does, please see [`CaptureBackendTrait`].
 /// # Quirks
@@ -282,21 +285,17 @@ impl CaptureBackendTrait for AVFoundationCaptureDevice {
     fn frame(&mut self) -> Result<Buffer, NokhwaError> {
         self.refresh_camera_format()?;
         let cfmt = self.camera_format();
-        let (bytes, _fmt, capture_ts) = self
-            .frame_buffer_receiver
-            .recv()
-            .map_err(|why| NokhwaError::ReadFrameError(why.to_string()))?;
+        let (bytes, _fmt, capture_ts) =
+            recv_frame_within_timeout(&self.frame_buffer_receiver, FRAME_RECV_TIMEOUT)?;
         let buffer = Buffer::with_timestamp(cfmt.resolution(), &bytes, cfmt.format(), capture_ts);
         let _ = self.frame_buffer_receiver.drain();
         Ok(buffer)
     }
 
     fn frame_raw(&mut self) -> Result<Cow<'_, [u8]>, NokhwaError> {
-        let result = match self.frame_buffer_receiver.recv() {
-            Ok(recv) => Ok(Cow::from(recv.0)),
-            Err(why) => Err(NokhwaError::ReadFrameError(why.to_string())),
-        };
-        result
+        let (bytes, _fmt, _capture_ts) =
+            recv_frame_within_timeout(&self.frame_buffer_receiver, FRAME_RECV_TIMEOUT)?;
+        Ok(Cow::from(bytes))
     }
 
     fn stop_stream(&mut self) -> Result<(), NokhwaError> {
@@ -353,6 +352,61 @@ impl Drop for AVFoundationCaptureDevice {
     fn drop(&mut self) {
         if self.stop_stream().is_err() {}
         self.device.unlock();
+    }
+}
+
+// A disconnected device never drops its `Sender`, so a plain `recv()` would block
+// forever; bounding the wait turns that hang into a reportable error.
+#[cfg(target_os = "macos")]
+fn recv_frame_within_timeout(
+    receiver: &Receiver<(Vec<u8>, FrameFormat, Option<Duration>)>,
+    timeout: Duration,
+) -> Result<(Vec<u8>, FrameFormat, Option<Duration>), NokhwaError> {
+    receiver.recv_timeout(timeout).map_err(|why| match why {
+        flume::RecvTimeoutError::Timeout => NokhwaError::ReadFrameError(format!(
+            "no frame received within {}s; the capture device may have been disconnected",
+            timeout.as_secs()
+        )),
+        flume::RecvTimeoutError::Disconnected => NokhwaError::ReadFrameError(why.to_string()),
+    })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod recv_frame_within_timeout_tests {
+    use super::recv_frame_within_timeout;
+    use nokhwa_core::types::FrameFormat;
+    use std::time::Duration;
+
+    #[test]
+    fn returns_ok_when_a_frame_is_already_available() {
+        let (sender, receiver) = flume::unbounded();
+        sender
+            .send((vec![1, 2, 3], FrameFormat::MJPEG, None))
+            .expect("send should succeed on an unbounded channel");
+
+        let result = recv_frame_within_timeout(&receiver, Duration::from_secs(5));
+
+        let (bytes, format, capture_ts) = result.expect("a queued frame should be returned");
+        assert_eq!(bytes, vec![1, 2, 3]);
+        assert_eq!(format, FrameFormat::MJPEG);
+        assert_eq!(capture_ts, None);
+    }
+
+    #[test]
+    fn returns_read_frame_error_mentioning_disconnection_when_no_frame_arrives_in_time() {
+        let (_sender, receiver) = flume::unbounded::<(Vec<u8>, FrameFormat, Option<Duration>)>();
+
+        let result = recv_frame_within_timeout(&receiver, Duration::from_millis(10));
+
+        match result {
+            Err(nokhwa_core::error::NokhwaError::ReadFrameError(message)) => {
+                assert!(
+                    message.contains("disconnect"),
+                    "expected message to mention disconnection, got: {message}"
+                );
+            }
+            other => panic!("expected ReadFrameError, got: {other:?}"),
+        }
     }
 }
 
